@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -270,57 +271,49 @@ func handleTags(w http.ResponseWriter, r *http.Request) {
 	jsonResponse(w, tags)
 }
 
+func apiKeyValid(r *http.Request) bool {
+	apiKey := os.Getenv("API_KEY")
+	if apiKey == "" {
+		return false
+	}
+	want := []byte("Bearer " + apiKey)
+	got := []byte(r.Header.Get("Authorization"))
+	return subtle.ConstantTimeCompare(got, want) == 1
+}
+
+// authMiddleware protects the REST API. It fails closed: without API_KEY set,
+// the REST API is disabled instead of open to anyone.
 func authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		apiKey := os.Getenv("API_KEY")
-		if apiKey == "" {
-			next(w, r)
+		if os.Getenv("API_KEY") == "" {
+			jsonError(w, "REST API disabled: set API_KEY to enable it", http.StatusServiceUnavailable)
 			return
 		}
-		auth := r.Header.Get("Authorization")
-		if auth != "Bearer "+apiKey {
-			jsonError(w, "unauthorized", 401)
+		if !apiKeyValid(r) {
+			jsonError(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
 		next(w, r)
 	}
 }
 
-func authHandlerMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		apiKey := os.Getenv("API_KEY")
-		if apiKey == "" {
-			next.ServeHTTP(w, r)
-			return
-		}
-		if r.Header.Get("Authorization") != "Bearer "+apiKey {
-			jsonError(w, "unauthorized", 401)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
+func writesEnabled() bool {
+	return os.Getenv("ENABLE_WRITES") == "true"
 }
 
-func debugAuthMiddleware(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if os.Getenv("DEBUG") != "true" {
-			jsonError(w, "not found", 404)
-			return
-		}
-
-		apiKey := os.Getenv("API_KEY")
-		if apiKey == "" {
-			jsonError(w, "debug endpoints require API_KEY", 503)
-			return
-		}
-
-		if r.Header.Get("Authorization") != "Bearer "+apiKey {
-			jsonError(w, "unauthorized", 401)
-			return
-		}
-
-		next(w, r)
+// mcpEndpointPath returns the secret MCP path /mcp/<MCP_SECRET>. claude.ai
+// custom connectors cannot send a bearer token, so the secret lives in the URL.
+func mcpEndpointPath() (string, error) {
+	secret := os.Getenv("MCP_SECRET")
+	if len(secret) < 32 {
+		return "", errors.New("MCP_SECRET must be set to a random string of at least 32 characters")
 	}
+	for _, c := range secret {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			return "", errors.New("MCP_SECRET may only contain letters, digits, - and _")
+		}
+	}
+	return "/mcp/" + secret, nil
 }
 
 func runInitialSync(s initialSyncer) error {
@@ -377,6 +370,16 @@ func main() {
 		log.Fatal("THINGS_USERNAME and THINGS_PASSWORD must be set")
 	}
 
+	mcpPath, err := mcpEndpointPath()
+	if err != nil {
+		log.Fatal(err)
+	}
+	if writesEnabled() {
+		log.Println("ENABLE_WRITES=true: write tools are enabled")
+	} else {
+		log.Println("Read-only mode: write tools are disabled")
+	}
+
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8080"
@@ -385,7 +388,6 @@ func main() {
 	client = things.New(things.APIEndpoint, username, password)
 	client.Debug = os.Getenv("DEBUG") == "true"
 
-	var err error
 	syncer, err = sync.Open("/data/things.db", client)
 	if err != nil {
 		log.Fatalf("failed to open sync database: %v", err)
@@ -425,139 +427,16 @@ func main() {
 	http.HandleFunc("/api/areas", authMiddleware(handleAreas))
 	http.HandleFunc("/api/tags", authMiddleware(handleTags))
 
-	// Write endpoints
-	http.HandleFunc("/api/tasks/create", authMiddleware(handleCreateTask))
-	http.HandleFunc("/api/tasks/complete", authMiddleware(handleCompleteTask))
-	http.HandleFunc("/api/tasks/trash", authMiddleware(handleTrashTask))
-	http.HandleFunc("/api/tasks/edit", authMiddleware(handleEditTask))
+	// Write endpoints, only with ENABLE_WRITES=true
+	if writesEnabled() {
+		http.HandleFunc("/api/tasks/create", authMiddleware(handleCreateTask))
+		http.HandleFunc("/api/tasks/complete", authMiddleware(handleCompleteTask))
+		http.HandleFunc("/api/tasks/trash", authMiddleware(handleTrashTask))
+		http.HandleFunc("/api/tasks/edit", authMiddleware(handleEditTask))
+	}
 
-	// Debug endpoint — dump raw write history items
-	http.HandleFunc("/api/debug/history", debugAuthMiddleware(func(w http.ResponseWriter, r *http.Request) {
-		items, err := history.RawItems()
-		if err != nil {
-			jsonError(w, err.Error(), 500)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(items)
-	}))
-
-	// Debug endpoint — list all history keys (uses SDK method with auth)
-	http.HandleFunc("/api/debug/histories", debugAuthMiddleware(func(w http.ResponseWriter, r *http.Request) {
-		histories, err := client.Histories()
-		if err != nil {
-			jsonError(w, fmt.Sprintf("list histories failed: %v", err), 500)
-			return
-		}
-		keys := make([]string, len(histories))
-		for i, h := range histories {
-			keys[i] = h.ID
-		}
-		jsonResponse(w, map[string]any{
-			"own_history": history.ID,
-			"all_keys":    keys,
-			"total":       len(keys),
-		})
-	}))
-
-	// Debug endpoint — delete the current history key (uses SDK method with auth)
-	http.HandleFunc("/api/debug/delete-history", debugAuthMiddleware(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			jsonError(w, "POST required", 405)
-			return
-		}
-		keyToDelete := history.ID
-		var body struct {
-			Key string `json:"key"`
-		}
-		ok, err := decodeOptionalJSONBody(w, r, &body)
-		if err != nil {
-			if isRequestBodyTooLarge(err) {
-				jsonError(w, errRequestBodyTooLarge.Error(), http.StatusRequestEntityTooLarge)
-				return
-			}
-		} else if ok && body.Key != "" {
-			keyToDelete = body.Key
-		}
-		h := client.HistoryWithID(keyToDelete)
-		if err := h.Delete(); err != nil {
-			jsonError(w, fmt.Sprintf("delete failed: %v", err), 500)
-			return
-		}
-		log.Printf("[DELETE-HISTORY] key=%s deleted successfully", keyToDelete)
-		jsonResponse(w, map[string]any{
-			"deleted": keyToDelete,
-			"status":  "accepted",
-		})
-	}))
-
-	// Debug endpoint — delete account and recreate it
-	http.HandleFunc("/api/debug/nuke-account", debugAuthMiddleware(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			jsonError(w, "POST required", 405)
-			return
-		}
-		email := client.EMail
-		password := os.Getenv("THINGS_PASSWORD")
-
-		log.Printf("[NUKE] Deleting account %s...", email)
-		if err := client.Accounts.Delete(); err != nil {
-			jsonError(w, fmt.Sprintf("delete failed: %v", err), 500)
-			return
-		}
-		log.Printf("[NUKE] Account deleted. Recreating...")
-
-		newClient, err := client.Accounts.SignUp(email, password)
-		if err != nil {
-			jsonError(w, fmt.Sprintf("signup failed: %v", err), 500)
-			return
-		}
-		log.Printf("[NUKE] Signup complete. Account needs email confirmation.")
-
-		_ = newClient
-		jsonResponse(w, map[string]any{
-			"status":  "account deleted and re-created",
-			"email":   email,
-			"message": "Check email for confirmation code, then POST to /api/debug/confirm-account",
-		})
-	}))
-
-	// Debug endpoint — confirm account with email code
-	http.HandleFunc("/api/debug/confirm-account", debugAuthMiddleware(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			jsonError(w, "POST required", 405)
-			return
-		}
-		var body struct {
-			Code string `json:"code"`
-		}
-		if err := decodeJSONBody(w, r, &body); err != nil {
-			if isRequestBodyTooLarge(err) {
-				jsonError(w, errRequestBodyTooLarge.Error(), http.StatusRequestEntityTooLarge)
-				return
-			}
-			jsonError(w, "JSON body with 'code' required", 400)
-			return
-		}
-		if body.Code == "" {
-			jsonError(w, "JSON body with 'code' required", 400)
-			return
-		}
-		if err := client.Accounts.Confirm(body.Code); err != nil {
-			jsonError(w, fmt.Sprintf("confirm failed: %v", err), 500)
-			return
-		}
-		if err := client.Accounts.AcceptSLA(); err != nil {
-			log.Printf("[CONFIRM] SLA accept failed (non-fatal): %v", err)
-		}
-		log.Printf("[CONFIRM] Account confirmed and SLA accepted")
-		jsonResponse(w, map[string]any{
-			"status": "confirmed",
-		})
-	}))
-
-	// MCP endpoint (no bearer auth — claude.ai connectors use OAuth which we don't implement)
-	http.Handle("/mcp", newMCPHandler())
+	// MCP endpoint: only reachable on the secret path /mcp/<MCP_SECRET>
+	http.Handle(mcpPath, newMCPHandler(mcpPath))
 
 	shutdownCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

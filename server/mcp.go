@@ -884,7 +884,7 @@ func countStatus(checks []smokeCheck, status string) int {
 // MCP server setup
 // ---------------------------------------------------------------------------
 
-func newMCPHandler() http.Handler {
+func newMCPHandler(endpointPath string) http.Handler {
 	s := server.NewMCPServer("Things Cloud", "1.1.0")
 
 	// --- Read tools ---
@@ -1090,6 +1090,31 @@ func newMCPHandler() http.Handler {
 		),
 	), mcpGetTag)
 
+	// --- Search tools ---
+
+	s.AddTool(mcp.NewTool("things_search_tasks",
+		mcp.WithDescription("Search for tasks by title or note content (case-insensitive substring match)"),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithString("query",
+			mcp.Required(),
+			mcp.Description("Text to search for in task titles and notes"),
+		),
+	), mcpSearchTasks)
+
+	// Write tools (including the smoke test, which creates a real task) are
+	// only registered when ENABLE_WRITES=true. Default is read-only.
+	if writesEnabled() {
+		registerWriteTools(s)
+	}
+
+	return server.NewStreamableHTTPServer(s,
+		server.WithEndpointPath(endpointPath),
+		server.WithStateLess(true),
+	)
+}
+
+// registerWriteTools adds every tool that changes data in Things Cloud.
+func registerWriteTools(s *server.MCPServer) {
 	// --- Write tools ---
 
 	s.AddTool(mcp.NewTool("things_create_task",
@@ -1278,17 +1303,6 @@ func newMCPHandler() http.Handler {
 		),
 	), mcpCreateProject)
 
-	// --- Search tools ---
-
-	s.AddTool(mcp.NewTool("things_search_tasks",
-		mcp.WithDescription("Search for tasks by title or note content (case-insensitive substring match)"),
-		mcp.WithReadOnlyHintAnnotation(true),
-		mcp.WithString("query",
-			mcp.Required(),
-			mcp.Description("Text to search for in task titles and notes"),
-		),
-	), mcpSearchTasks)
-
 	// --- Checklist item tools ---
 
 	s.AddTool(mcp.NewTool("things_create_checklist_item",
@@ -1333,9 +1347,4 @@ func newMCPHandler() http.Handler {
 	s.AddTool(mcp.NewTool("things_smoke_test",
 		mcp.WithDescription("Run a smoke test that creates a task, verifies read/edit/complete, then cleans up. Returns pass/fail results for each check."),
 	), mcpSmokeTest)
-
-	return server.NewStreamableHTTPServer(s,
-		server.WithEndpointPath("/mcp"),
-		server.WithStateLess(true),
-	)
 }

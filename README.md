@@ -4,6 +4,18 @@ A Go server and SDK for the [Things 3](https://culturedcode.com/things/) cloud A
 
 Built on a reverse-engineered, unofficial SDK — there is no official API documentation from Cultured Code.
 
+## Hardened read-only mode
+
+This fork runs read-only and locked down by default:
+
+- `MCP_SECRET` (required): a random string of at least 32 letters, digits, `-` or `_`. The MCP endpoint is only served at `/mcp/<MCP_SECRET>`; plain `/mcp` returns 404. Generate one with `openssl rand -hex 32`.
+- `ENABLE_WRITES` (optional): set to `true` to register the write tools (create, edit, complete, trash, move, checklist changes, smoke test) and the REST write endpoints. Unset means read-only.
+- `API_KEY`: the REST API under `/api/*` is disabled unless `API_KEY` is set.
+- The debug endpoints (history dump, delete-history, nuke-account, confirm-account) are removed.
+- With `DEBUG=true`, the `Authorization` header (your Things password) is redacted from logs.
+
+Connector URL for claude.ai: `https://<your-app>.fly.dev/mcp/<MCP_SECRET>`. Treat that URL as a password.
+
 ## What it does
 
 The server syncs your Things Cloud data into a local SQLite database and exposes it through two interfaces:
