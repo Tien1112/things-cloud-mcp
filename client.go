@@ -126,7 +126,7 @@ func (c *Client) do(req *http.Request) (*http.Response, error) {
 
 	if c.Debug {
 		bs, _ := httputil.DumpRequest(req, true)
-		log.Println("REQUEST:", formatDebugLogBody(bs))
+		log.Println("REQUEST:", formatDebugLogBody(redactAuthorization(bs)))
 	}
 
 	resp, err := c.client.Do(req)

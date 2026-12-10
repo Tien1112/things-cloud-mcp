@@ -1,0 +1,21 @@
+# Copy to fly.toml (which is git-ignored) and change "app" to your own unique Fly app name before the first deploy.
+app = "things-cloud-mcp-change-me"
+primary_region = "ams"
+
+[build]
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+[[mounts]]
+  source = "things_data"
+  destination = "/data"
+
+[[vm]]
+  memory = "1gb"
+  cpu_kind = "shared"
+  cpus = 1
